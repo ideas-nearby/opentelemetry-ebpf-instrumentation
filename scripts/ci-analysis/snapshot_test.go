@@ -4,6 +4,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -126,4 +128,172 @@ func TestReadSnapshotRejectsFutureVersion(t *testing.T) {
 	_, err := readSnapshot(path)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "newer than supported")
+}
+
+func TestMergeSnapshotsPreservesWorstOutcomeAcrossShards(t *testing.T) {
+	outcomes := []string{"unknown", "skipped", "passed", "flaky-passed", "failed"}
+	for i, first := range outcomes {
+		for j, second := range outcomes {
+			t.Run(first+"/"+second, func(t *testing.T) {
+				results := []TestResult{
+					{RunID: "1", Workflow: "wf", Package: "pkg", Test: "TestX", Outcome: first},
+					{RunID: "1", Workflow: "wf", Package: "pkg", Test: "TestX", Outcome: second},
+				}
+				for k := range results {
+					if results[k].Outcome == "failed" || results[k].Outcome == "flaky-passed" {
+						results[k].ErrorFingerprint = "timeout"
+						results[k].ErrorSnippet = "context deadline exceeded"
+					}
+				}
+				want := results[0]
+				if j > i {
+					want = results[1]
+				}
+				for _, snaps := range [][]Snapshot{
+					{{Results: results}},
+					{{Results: results[:1]}, {Results: results[1:]}},
+				} {
+					_, got := mergeSnapshots(snaps)
+					require.Equal(t, []TestResult{want}, got)
+				}
+			})
+		}
+	}
+}
+
+func TestMergeSnapshotsPrefersErrorDetails(t *testing.T) {
+	tests := []struct {
+		name   string
+		first  TestResult
+		second TestResult
+		want   TestResult
+	}{
+		{
+			name:   "missing details",
+			second: TestResult{ErrorFingerprint: "timeout", ErrorSnippet: "context deadline exceeded"},
+			want:   TestResult{ErrorFingerprint: "timeout", ErrorSnippet: "context deadline exceeded"},
+		},
+		{
+			name:   "missing fingerprint",
+			first:  TestResult{ErrorSnippet: "no error output"},
+			second: TestResult{ErrorFingerprint: "timeout", ErrorSnippet: "context deadline exceeded"},
+			want:   TestResult{ErrorFingerprint: "timeout", ErrorSnippet: "context deadline exceeded"},
+		},
+		{
+			name:   "missing snippet",
+			first:  TestResult{ErrorFingerprint: "timeout"},
+			second: TestResult{ErrorFingerprint: "panic", ErrorSnippet: "panic: bad value"},
+			want:   TestResult{ErrorFingerprint: "panic", ErrorSnippet: "panic: bad value"},
+		},
+		{
+			name:   "snippet alone",
+			second: TestResult{ErrorSnippet: "panic: bad value"},
+			want:   TestResult{ErrorSnippet: "panic: bad value"},
+		},
+		{
+			name:   "fingerprint alone",
+			second: TestResult{ErrorFingerprint: "timeout"},
+			want:   TestResult{ErrorFingerprint: "timeout"},
+		},
+		{
+			name:   "severity before details",
+			first:  TestResult{Outcome: "failed"},
+			second: TestResult{Outcome: "flaky-passed", ErrorFingerprint: "timeout", ErrorSnippet: "context deadline exceeded"},
+			want:   TestResult{Outcome: "failed"},
+		},
+		{
+			name:   "replace entire lower ranked result",
+			first:  TestResult{Outcome: "flaky-passed", ErrorFingerprint: "timeout", ErrorSnippet: "context deadline exceeded"},
+			second: TestResult{Outcome: "failed"},
+			want:   TestResult{Outcome: "failed"},
+		},
+		{
+			name:  "keep populated details",
+			first: TestResult{ErrorFingerprint: "timeout", ErrorSnippet: "context deadline exceeded"},
+			want:  TestResult{ErrorFingerprint: "timeout", ErrorSnippet: "context deadline exceeded"},
+		},
+		{
+			name:   "keep first complete result",
+			first:  TestResult{ErrorFingerprint: "timeout", ErrorSnippet: "context deadline exceeded"},
+			second: TestResult{ErrorFingerprint: "panic", ErrorSnippet: "panic: bad value"},
+			want:   TestResult{ErrorFingerprint: "timeout", ErrorSnippet: "context deadline exceeded"},
+		},
+		{
+			name:   "do not discard fingerprint for snippet",
+			first:  TestResult{ErrorFingerprint: "timeout"},
+			second: TestResult{ErrorSnippet: "panic: bad value"},
+			want:   TestResult{ErrorFingerprint: "timeout"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, result := range []*TestResult{&tt.first, &tt.second, &tt.want} {
+				result.RunID = "1"
+				result.Package = "pkg"
+				result.Test = "TestX"
+				if result.Outcome == "" {
+					result.Outcome = "failed"
+				}
+			}
+			_, got := mergeSnapshots([]Snapshot{{Results: []TestResult{tt.first}}, {Results: []TestResult{tt.second}}})
+			require.Equal(t, []TestResult{tt.want}, got)
+		})
+	}
+}
+
+func TestMergeSnapshotsPreservesShardFailuresInReport(t *testing.T) {
+	for _, outcome := range []string{"failed", "flaky-passed"} {
+		t.Run(outcome, func(t *testing.T) {
+			meta := RunMeta{RunID: "1", Workflow: "Unit tests", CreatedAt: "2026-05-01T00:00:00Z"}
+			metaMap := map[string]RunMeta{"1": meta}
+			dir := t.TempDir()
+			for _, arch := range []string{"amd64", "arm64"} {
+				event := TestEvent{Package: "pkg", Test: "TestX", Action: "pass"}
+				events := []TestEvent{event}
+				if arch == "arm64" {
+					event.Action = "output"
+					event.Output = "panic: shard failed\n"
+					events = []TestEvent{event}
+					event.Action = "fail"
+					event.Output = ""
+					events = append(events, event)
+					if outcome == "flaky-passed" {
+						event.Action = "pass"
+						events = append(events, event)
+					}
+				}
+				var log bytes.Buffer
+				for _, event := range events {
+					require.NoError(t, json.NewEncoder(&log).Encode(event))
+				}
+				path := filepath.Join(dir, "1", "unit-reports-0-"+arch+"-1")
+				require.NoError(t, os.MkdirAll(path, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(path, "tests.log"), log.Bytes(), 0o644))
+			}
+			results, err := parseAllReports(dir, "", metaMap)
+			require.NoError(t, err)
+			require.Len(t, results, 2)
+			require.Equal(t, "passed", results[0].Outcome)
+			require.Equal(t, outcome, results[1].Outcome)
+			require.NotEmpty(t, results[1].ErrorFingerprint)
+			require.NotEmpty(t, results[1].ErrorSnippet)
+			var daily bytes.Buffer
+			require.NoError(t, writeReport(&daily, "Report", results, metaMap, "test/repo"))
+
+			snap := Snapshot{Version: snapshotVersion, Kind: snapshotKindDaily, Runs: []RunMeta{meta}, Results: results}
+			path := filepath.Join(t.TempDir(), "snapshot.json")
+			for range 2 {
+				require.NoError(t, writeSnapshot(path, snap))
+				loaded, err := readSnapshot(path)
+				require.NoError(t, err)
+				runs, merged := mergeSnapshots([]Snapshot{loaded, loaded})
+				require.Equal(t, []RunMeta{meta}, runs)
+				require.Equal(t, []TestResult{results[1]}, merged)
+				var weekly bytes.Buffer
+				require.NoError(t, writeReport(&weekly, "Report", merged, metaMap, "test/repo"))
+				require.Equal(t, daily.String(), weekly.String())
+				snap = Snapshot{Version: snapshotVersion, Kind: snapshotKindWeekly, Runs: runs, Results: merged}
+			}
+		})
+	}
 }
