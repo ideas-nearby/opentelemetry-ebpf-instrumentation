@@ -219,6 +219,12 @@ func TestMergeSnapshotsPrefersErrorDetails(t *testing.T) {
 			want:   TestResult{ErrorFingerprint: "timeout", ErrorSnippet: "context deadline exceeded"},
 		},
 		{
+			name:   "prefer fingerprint over snippet",
+			first:  TestResult{ErrorSnippet: "context deadline exceeded"},
+			second: TestResult{ErrorFingerprint: "panic"},
+			want:   TestResult{ErrorFingerprint: "panic"},
+		},
+		{
 			name:   "do not discard fingerprint for snippet",
 			first:  TestResult{ErrorFingerprint: "timeout"},
 			second: TestResult{ErrorSnippet: "panic: bad value"},
