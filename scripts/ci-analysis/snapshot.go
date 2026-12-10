@@ -96,7 +96,8 @@ func loadSnapshots(dir string) ([]Snapshot, error) {
 // by run_id (for runs) and by (run_id, package, test) for results. Daily
 // snapshots overlap when the source workflow uses a multi-day lookback
 // window — the same run can appear in several daily snapshots — so dedup
-// is required to keep the rollup arithmetic correct.
+// is required to keep the rollup arithmetic correct. The worst shard outcome
+// wins, with populated error details preferred when outcomes tie.
 func mergeSnapshots(snaps []Snapshot) ([]RunMeta, []TestResult) {
 	runMap := map[string]RunMeta{}
 	type resultKey struct {
@@ -113,7 +114,12 @@ func mergeSnapshots(snaps []Snapshot) ([]RunMeta, []TestResult) {
 		}
 		for _, r := range s.Results {
 			k := resultKey{r.RunID, pkgTest{r.Package, r.Test}}
-			if _, exists := resultMap[k]; !exists {
+			current, exists := resultMap[k]
+			rank, currentRank := outcomeRank(r.Outcome), outcomeRank(current.Outcome)
+			preferDetails := current.ErrorFingerprint == "" && r.ErrorFingerprint != "" ||
+				current.ErrorSnippet == "" && r.ErrorSnippet != "" &&
+					(current.ErrorFingerprint == "" || r.ErrorFingerprint != "")
+			if !exists || rank > currentRank || rank == currentRank && preferDetails {
 				resultMap[k] = r
 			}
 		}
